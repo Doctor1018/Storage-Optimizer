@@ -1,0 +1,6 @@
+timestamp,file_path,size_bytes,entropy,action
+2026-01-01,doc1.txt,1024,0.45,compress
+2026-01-02,img1.jpg,204800,0.92,skip
+2026-01-03,video1.mp4,10485760,0.97,archive
+2026-01-04,backup.zip,5242880,0.99,skip
+2026-01-05,notes.md,512,0.38,compress

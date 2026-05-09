@@ -1,0 +1,1 @@
+{"app_name": "StorageOptimizer", "version": "1.0.0", "settings": {"entropy_threshold": 0.85, "hot_days": 7, "warm_days": 30, "db_path": "storage.db", "scan_threads": 4, "max_file_size_mb": 500}}

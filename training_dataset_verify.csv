@@ -1,0 +1,4 @@
+file_type,size_bytes,entropy_score,access_frequency,already_compressed,video_bitrate,video_codec,compressibility_delta,best_strategy,best_score,data_source
+Other,1024,0.9775,HOT,False,0,,1.0,no_compression,0.0,real
+Document,15327830,0.2075,COLD,False,0,,0.185,max_compression,210893.5559,synthetic
+Other,913,0.9238,HOT,False,0,,1.0114,no_compression,0.0,augmented
