@@ -188,6 +188,21 @@ except Exception as e:
     st.error(f"Failed to connect to storage database: {e}")
     st.stop()
 
+# Initialize background autopilot daemon thread asynchronously
+import threading
+from core.autonomous_worker import AutonomousDaemon
+
+if "daemon_started" not in st.session_state:
+    try:
+        # Create a background worker that polls the DB every 2 seconds
+        daemon = AutonomousDaemon(db.db_path, poll_interval=2)
+        t = threading.Thread(target=daemon.start, daemon=True)
+        t.start()
+        st.session_state["daemon_started"] = True
+        print("[App] Background Autopilot Daemon Thread Started.")
+    except Exception as daemon_err:
+        print(f"[App] Failed to start background daemon: {daemon_err}")
+
 # ─────────────────────────────────────────────────────────────────────────────
 # SIDEBAR CONTROL PANEL
 # ─────────────────────────────────────────────────────────────────────────────
@@ -226,11 +241,12 @@ with col_header_2:
         st.rerun()
 
 # Tabs
-tab_overview, tab_genealogy, tab_semantic, tab_decisions, tab_retraining = st.tabs([
+tab_overview, tab_genealogy, tab_semantic, tab_decisions, tab_autopilot, tab_retraining = st.tabs([
     "📊 Storage Overview", 
     "🌳 File Genealogy (CDC)", 
     "🧠 Semantic Duplicates (AI)", 
     "📋 Interactive Decision Log", 
+    "🤖 Autopilot Command Center",
     "⚙️ Retraining & Drift"
 ])
 
@@ -709,3 +725,156 @@ with tab_retraining:
             st.line_chart(df_hist.set_index("scan_timestamp")[["rules_applied", "ml_used"]])
     else:
         st.info("Telemetry histories will populate as multiple CLI scans are conducted.")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TAB 5: AUTOPILOT COMMAND CENTER
+# ─────────────────────────────────────────────────────────────────────────────
+with tab_autopilot:
+    st.markdown("### 🤖 Autonomous Autopilot & Rollback Command Center")
+    st.markdown("Monitor or toggle the closed-loop optimization worker. Revert physical file operations instantly with absolute transactional integrity.")
+
+    # 1. Autopilot control switch
+    autopilot_enabled = db.get_metadata("autopilot_enabled") == "true"
+    
+    st.markdown('<div class="premium-card">', unsafe_allow_html=True)
+    col_ap_switch, col_ap_status = st.columns([7, 3])
+    with col_ap_switch:
+        st.markdown("#### Autopilot Mode Switch")
+        st.markdown("When enabled, the system automatically runs background optimizations on all recommendations exceeding **80% confidence** (no manual approval required).")
+        
+        new_status = st.toggle(
+            "Toggle Autopilot Mode", 
+            value=autopilot_enabled, 
+            key="autopilot_toggle_widget",
+            help="Click to enable or disable fully autonomous closed-loop optimization daemon."
+        )
+        if new_status != autopilot_enabled:
+            db.set_metadata("autopilot_enabled", "true" if new_status else "false")
+            st.toast("Autopilot Mode Updated!", icon="🤖")
+            st.rerun()
+            
+    with col_ap_status:
+        if new_status:
+            st.markdown("""
+            <div style="background:rgba(0, 242, 254, 0.1); border:1px solid #00f2fe; padding:15px; border-radius:8px; text-align:center; height:100%;">
+                <span style="font-size:2rem; color:#00f2fe;">🤖</span>
+                <h4 style="margin:5px 0; color:#00f2fe;">AUTOPILOT: ON</h4>
+                <p style="font-size:0.8rem; opacity:0.8; margin:0;">System is continuously optimizing drive space autonomously</p>
+            </div>
+            """, unsafe_allow_html=True)
+        else:
+            st.markdown("""
+            <div style="background:rgba(255, 255, 255, 0.05); border:1px solid rgba(255,255,255,0.1); padding:15px; border-radius:8px; text-align:center; height:100%;">
+                <span style="font-size:2rem; opacity:0.5;">🤝</span>
+                <h4 style="margin:5px 0; opacity:0.8;">COOPERATIVE MODE</h4>
+                <p style="font-size:0.8rem; opacity:0.6; margin:0;">Waiting for explicit user 'Accept' actions in Decision Log</p>
+            </div>
+            """, unsafe_allow_html=True)
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    # 2. Performance and Execution Queue
+    st.markdown("---")
+    st.markdown("#### Active Execution Queue")
+    
+    # Query database for executing / running files
+    queue_cursor = db.conn.execute("""
+        SELECT id, filename, action, estimated_savings, confidence, execution_status
+        FROM decisions
+        WHERE execution_status IN ('running', 'pending') AND user_feedback = 'accepted'
+        ORDER BY timestamp DESC
+    """)
+    queue_rows = queue_cursor.fetchall()
+    
+    if not queue_rows:
+        st.info("No active operations in progress. Accept recommendations in the **Interactive Decision Log** or enable **Autopilot** to populate the queue.")
+    else:
+        st.write(f"Executing **{len(queue_rows)}** operations in queue:")
+        for q in queue_rows:
+            status_color = "#00f2fe" if q['execution_status'] == 'running' else "#a8b2c1"
+            st.markdown(f"""
+            <div style="background:rgba(255,255,255,0.02); border-radius:6px; padding:10px; margin-bottom:8px; border:1px solid rgba(255,255,255,0.05); display:flex; justify-content:space-between; align-items:center;">
+                <div>
+                    <span style="background:rgba(255,255,255,0.08); padding:2px 6px; border-radius:4px; font-size:0.75rem; font-weight:600; text-transform:uppercase; margin-right:8px;">{q['action']}</span>
+                    <span style="font-size:0.85rem; font-family:monospace;">{os.path.basename(q['filename'])}</span>
+                </div>
+                <div>
+                    <span style="color:{status_color}; font-size:0.8rem; font-weight:600; text-transform:uppercase; margin-right:12px;">● {q['execution_status']}</span>
+                    <span style="font-size:0.8rem; opacity:0.8;">Est. Savings: {format_bytes(q['estimated_savings'])}</span>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+
+    # 3. Rollback Center Grid
+    st.markdown("---")
+    st.markdown("#### Physical Rollback & Recovery Grid")
+    st.markdown("Every completed physical optimization is transaction-logged below. You can revert any decision at any time to restore the original file.")
+    
+    # Query database for successfully executed decisions
+    completed_cursor = db.conn.execute("""
+        SELECT id, filename, action, estimated_savings, confidence, execution_status, executed_at, error_message
+        FROM decisions
+        WHERE execution_status IN ('success', 'failed', 'rolled_back')
+        ORDER BY executed_at DESC
+    """)
+    completed_rows = completed_cursor.fetchall()
+    
+    if not completed_rows:
+        st.info("No completed optimizations recorded yet. Run the CLI optimizer or accept decisions to begin.")
+    else:
+        for r in completed_rows:
+            r_id = r['id']
+            filename = os.path.basename(r['filename'])
+            action = r['action']
+            savings = r['estimated_savings']
+            status = r['execution_status']
+            time_exec = r['executed_at'] or "Unknown"
+            err_msg = r['error_message'] or ""
+            
+            card_border = "rgba(0, 242, 254, 0.2)" if status == 'success' else ("rgba(255, 75, 75, 0.2)" if status == 'failed' else "rgba(255,255,255,0.05)")
+            card_background = "rgba(0, 242, 254, 0.02)" if status == 'success' else ("rgba(255, 75, 75, 0.02)" if status == 'failed' else "rgba(255,255,255,0.01)")
+            status_text = "SUCCESS" if status == 'success' else ("FAILED" if status == 'failed' else "ROLLED BACK")
+            status_color = "#00f2fe" if status == 'success' else ("#ff4b4b" if status == 'failed' else "#a8b2c1")
+            
+            st.markdown(f"""
+            <div style="background:{card_background}; border-radius:8px; padding:12px; margin-bottom:10px; border:1px solid {card_border};">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <div>
+                        <span style="font-weight:700; color:{status_color}; font-size:0.8rem; letter-spacing:0.05em; margin-right:10px;">{status_text}</span>
+                        <span style="font-family:monospace; font-size:0.9rem; font-weight:600;">{filename}</span>
+                    </div>
+                    <span style="font-size:0.8rem; color:#8b949e;">{time_exec}</span>
+                </div>
+                <div style="margin-top:6px; display:flex; justify-content:space-between; align-items:center;">
+                    <div style="font-size:0.8rem; opacity:0.8;">
+                        Action: <b>{action}</b> | Saved: <b>{format_bytes(savings)}</b>
+                        {f' | <span style="color:#ff4b4b;">Error: {err_msg}</span>' if err_msg else ''}
+                    </div>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+            
+            col_actions_left, col_actions_right = st.columns([8, 2])
+            with col_actions_left:
+                st.caption(f"Full Path: `{r['filename']}`")
+            with col_actions_right:
+                if status == 'success':
+                    if st.button("⏪ Rollback", key=f"rollback_btn_{r_id}", use_container_width=True):
+                        with st.spinner(f"Reverting {filename} to original bytes..."):
+                            try:
+                                from core.rollback_engine import RollbackEngine
+                                success = RollbackEngine.rollback_decision(r_id, db)
+                                if success:
+                                    st.toast(f"Successfully rolled back {filename}!", icon="⏪")
+                                    st.success(f"Restored: {filename}")
+                                    st.rerun()
+                                else:
+                                    st.error("Rollback process failed.")
+                            except Exception as roll_err:
+                                st.error(f"Rollback error: {roll_err}")
+                elif status == 'rolled_back':
+                    st.caption("Reverted")
+                else:
+                    if st.button("🔄 Reset", key=f"reset_btn_{r_id}", use_container_width=True):
+                        db.reset_decision_to_pending(r_id)
+                        st.toast("Reset to pending status.", icon="🔄")
+                        st.rerun()

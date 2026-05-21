@@ -342,21 +342,21 @@ def run_scan(
 def main():
     """Parse CLI arguments and run the scan."""
     parser = argparse.ArgumentParser(
-        description="AI-Driven Smart Storage Optimization Engine -- Phase 1-5 + ML",
+        description="AI-Driven Smart Storage Optimization Engine -- Phase 1-5 + ML & Autopilot",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
     python main.py ./test_data
     python main.py "D:\\MyExternalDrive"
-    python main.py "E:\\" --db ./my_scan.db
-    python main.py ./data --report insights.json
-    python main.py ./test_data --benchmark
-    python main.py ./test_data --benchmark --build-dataset
-    python main.py ./test_data --train-model
+    python main.py --execute-pending
+    python main.py --autopilot --poll-interval 2
+    python main.py --rollback 12
         """,
     )
     parser.add_argument(
         "target",
+        nargs="?",
+        default=None,
         help="Path to the directory to scan (e.g. D:\\MyDrive, ./folder)",
     )
     parser.add_argument(
@@ -384,8 +384,103 @@ Examples:
         action="store_true",
         help="Train compression strategy classifier (Phase 2 ML)",
     )
+    parser.add_argument(
+        "--execute-pending",
+        action="store_true",
+        help="Physically execute all pending accepted optimization actions from the database",
+    )
+    parser.add_argument(
+        "--autopilot",
+        action="store_true",
+        help="Start the background autonomous optimization worker daemon",
+    )
+    parser.add_argument(
+        "--rollback",
+        type=int,
+        default=None,
+        metavar="DECISION_ID",
+        help="Roll back a previously completed physical optimization decision by its SQLite ID",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=3,
+        help="Daemon database polling interval in seconds (default: 3)",
+    )
 
     args = parser.parse_args()
+
+    # Determine DB path
+    db_path = args.db
+    if not db_path:
+        db_path = os.path.join(os.getcwd(), "storage_profiles.db")
+
+    # 1. Check for rollback request
+    if args.rollback is not None:
+        from storage.database import DatabaseManager
+        from core.rollback_engine import RollbackEngine
+        db = DatabaseManager(db_path)
+        try:
+            print(f"[CLI] Initiating rollback for decision ID {args.rollback}...")
+            success = RollbackEngine.rollback_decision(args.rollback, db)
+            if success:
+                print(f"[CLI] Successfully reverted decision ID {args.rollback}.")
+            else:
+                print(f"[CLI] Failed to roll back decision ID {args.rollback}.")
+        except Exception as e:
+            print(f"[CLI] [ERROR] Rollback failed: {str(e)}")
+        finally:
+            db.close()
+        return
+
+    # 2. Check for execute pending request
+    if args.execute_pending:
+        from storage.database import DatabaseManager
+        from core.executor import ActionExecutor
+        db = DatabaseManager(db_path)
+        try:
+            pending = db.get_pending_accepted_decisions()
+            if not pending:
+                print("[CLI] No pending accepted decisions to execute.")
+                return
+            print(f"[CLI] Discovered {len(pending)} pending accepted decisions to execute.")
+            for d in pending:
+                d_id = d['id']
+                filepath = d['filename']
+                db.update_decision_execution_status(d_id, 'running')
+                try:
+                    rollback_data = ActionExecutor.execute_decision(d_id, db)
+                    import json
+                    db.update_decision_execution_status(d_id, 'success', rollback_data=json.dumps(rollback_data))
+                    print(f"[CLI] Success: Decision {d_id} successfully executed.")
+                except Exception as err:
+                    db.update_decision_execution_status(d_id, 'failed', error_message=str(err))
+                    print(f"[CLI] Failed: Decision {d_id} execution crashed: {str(err)}")
+        finally:
+            db.close()
+        return
+
+    # 3. Check for autopilot background daemon launch
+    if args.autopilot:
+        from storage.database import DatabaseManager
+        from core.autonomous_worker import AutonomousDaemon
+        # Auto-enable autopilot mode in DB metadata
+        db = DatabaseManager(db_path)
+        db.set_metadata("autopilot_enabled", "true")
+        db.close()
+        
+        daemon = AutonomousDaemon(db_path, poll_interval=args.poll_interval)
+        try:
+            daemon.start()
+        except KeyboardInterrupt:
+            daemon.stop()
+        return
+
+    # 4. Standard scan sequence (requires positional target directory)
+    if not args.target:
+        parser.print_help()
+        sys.exit(1)
+
     run_scan(
         args.target,
         args.db,

@@ -160,6 +160,18 @@ class DatabaseManager:
         """)
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_decisions_filename ON decisions(filename)")
 
+        # Add execution tracking columns to decisions retroactively
+        for col, col_type in [
+            ("execution_status", "TEXT DEFAULT 'pending'"),
+            ("executed_at", "TEXT"),
+            ("rollback_data", "TEXT"),
+            ("error_message", "TEXT"),
+        ]:
+            try:
+                self.conn.execute(f"ALTER TABLE decisions ADD COLUMN {col} {col_type}")
+            except sqlite3.OperationalError:
+                pass
+
         # 6. Legacy decision log tables (kept for drift detection & explainer pipeline)
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS decision_log (
@@ -879,7 +891,8 @@ class DatabaseManager:
     def get_interactive_decisions(self) -> List[Dict]:
         """Retrieve all records from the interactive decisions table."""
         cursor = self.conn.execute("""
-            SELECT id, file_id, filename, action, confidence, priority, estimated_savings, user_feedback, timestamp
+            SELECT id, file_id, filename, action, confidence, priority, estimated_savings, 
+                   user_feedback, timestamp, execution_status, executed_at, rollback_data, error_message
             FROM decisions
             ORDER BY timestamp DESC
         """)
@@ -892,6 +905,54 @@ class DatabaseManager:
             SET user_feedback = ?
             WHERE id = ?
         """, (feedback, decision_id))
+        self.conn.commit()
+
+    def update_decision_execution_status(self, decision_id: int, status: str, error_message: str = None, rollback_data: str = None):
+        """Update the physical execution transaction state in the decisions table."""
+        import datetime
+        executed_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") if status in ('success', 'failed', 'rolled_back') else None
+        self.conn.execute("""
+            UPDATE decisions
+            SET execution_status = ?,
+                executed_at = ?,
+                error_message = ?,
+                rollback_data = COALESCE(?, rollback_data)
+            WHERE id = ?
+        """, (status, executed_at, error_message, rollback_data, decision_id))
+        self.conn.commit()
+
+    def get_pending_accepted_decisions(self) -> List[Dict]:
+        """Retrieve all decisions that were accepted by the user but have not yet been executed."""
+        cursor = self.conn.execute("""
+            SELECT id, file_id, filename, action, confidence, priority, estimated_savings, 
+                   user_feedback, timestamp, execution_status, executed_at, rollback_data, error_message
+            FROM decisions
+            WHERE user_feedback = 'accepted' AND execution_status = 'pending'
+            ORDER BY priority DESC, estimated_savings DESC
+        """)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_pending_autopilot_decisions(self, min_confidence: float = 0.8) -> List[Dict]:
+        """Retrieve all high-confidence recommendations suitable for Autopilot execution."""
+        cursor = self.conn.execute("""
+            SELECT id, file_id, filename, action, confidence, priority, estimated_savings, 
+                   user_feedback, timestamp, execution_status, executed_at, rollback_data, error_message
+            FROM decisions
+            WHERE execution_status = 'pending' AND confidence >= ? AND action != 'skip'
+            ORDER BY priority DESC, estimated_savings DESC
+        """, (min_confidence,))
+        return [dict(row) for row in cursor.fetchall()]
+
+    def reset_decision_to_pending(self, decision_id: int):
+        """Reset the decision back to a pending execution state."""
+        self.conn.execute("""
+            UPDATE decisions
+            SET execution_status = 'pending',
+                executed_at = NULL,
+                error_message = NULL,
+                rollback_data = NULL
+            WHERE id = ?
+        """, (decision_id,))
         self.conn.commit()
 
     def get_genealogy_lineage(self) -> List[Dict]:
