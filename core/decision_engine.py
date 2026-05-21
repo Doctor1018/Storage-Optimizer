@@ -30,7 +30,7 @@ def _rule_duplicate(fv: FeatureVector) -> Optional[Decision]:
     extra_copies = fv.duplicate_count - 1
     savings = fv.size_bytes * extra_copies // fv.duplicate_count
     return Decision(
-        path=fv.path, name=fv.name, action="DEDUPLICATE",
+        path=fv.path, name=fv.name, action="deduplicate-chunks",
         confidence=0.95, confidence_band="HIGH", is_ml_predicted=False,
         decision_source="RULE",
         reasoning=f"File has {fv.duplicate_count} identical copies. Keeping one copy saves ~{extra_copies} redundant copies.",
@@ -38,14 +38,40 @@ def _rule_duplicate(fv: FeatureVector) -> Optional[Decision]:
         rules_triggered=["RULE_1_DUPLICATE"]
     )
 
+def _rule_semantic_duplicate(fv: FeatureVector) -> Optional[Decision]:
+    if not (0.0 <= fv.semantic_distance <= 0.5):
+        return None
+    savings = int(fv.size_bytes * 0.90)  # assume 90% savings if we deduplicate
+    return Decision(
+        path=fv.path, name=fv.name, action="deduplicate-semantically",
+        confidence=0.90, confidence_band="HIGH", is_ml_predicted=False,
+        decision_source="RULE",
+        reasoning=f"File has a conceptual duplicate (distance: {fv.semantic_distance:.4f}). Consolidating versions saves space.",
+        priority="HIGH", estimated_savings=savings,
+        rules_triggered=["RULE_SEMANTIC_DUPLICATE"]
+    )
+
+def _rule_near_duplicate(fv: FeatureVector) -> Optional[Decision]:
+    if fv.delta_percentage >= 0.20 or fv.delta_percentage < 0.0:
+        return None
+    savings = int(fv.size_bytes * (1.0 - fv.delta_percentage))
+    return Decision(
+        path=fv.path, name=fv.name, action="deduplicate-chunks",
+        confidence=0.90, confidence_band="HIGH", is_ml_predicted=False,
+        decision_source="RULE",
+        reasoning=f"File shares {1.0 - fv.delta_percentage:.1%} of Content-Defined Chunks with another file. CDC saves ~{1.0 - fv.delta_percentage:.1%}.",
+        priority="HIGH", estimated_savings=savings,
+        rules_triggered=["RULE_NEAR_DUPLICATE"]
+    )
+
 def _rule_hot_protection(fv: FeatureVector) -> Optional[Decision]:
     if fv.access_frequency != "HOT" or fv.is_duplicate:
         return None
     return Decision(
-        path=fv.path, name=fv.name, action="KEEP_HOT",
+        path=fv.path, name=fv.name, action="skip",
         confidence=0.90, confidence_band="HIGH", is_ml_predicted=False,
         decision_source="RULE",
-        reasoning=f"File was recently accessed (HOT tier, {fv.days_since_access}d ago). No optimization recommended to preserve fast access.",
+        reasoning=f"File was recently accessed (HOT tier, {fv.days_since_access}d ago). Skipped to preserve read performance.",
         priority="LOW", estimated_savings=0,
         rules_triggered=["RULE_2_HOT_PROTECTION"]
     )
@@ -55,10 +81,10 @@ def _rule_raw_video(fv: FeatureVector) -> Optional[Decision]:
         return None
     savings = int(fv.size_bytes * 0.70)
     return Decision(
-        path=fv.path, name=fv.name, action="RECOMMEND_OPTIMIZE",
+        path=fv.path, name=fv.name, action="transcode",
         confidence=0.90, confidence_band="HIGH", is_ml_predicted=False,
         decision_source="RULE",
-        reasoning=f"Video has HIGH redundancy ({fv.video_codec}, {fv.video_bitrate // 1000}kbps). Transcoding could save ~70% of space.",
+        reasoning=f"Video has HIGH redundancy ({fv.video_codec}, {fv.video_bitrate // 1000}kbps). Transcoding to HEVC could save ~70% space.",
         priority="HIGH", estimated_savings=savings,
         rules_triggered=["RULE_3_RAW_VIDEO"]
     )
@@ -68,10 +94,10 @@ def _rule_moderate_video(fv: FeatureVector) -> Optional[Decision]:
         return None
     savings = int(fv.size_bytes * 0.35)
     return Decision(
-        path=fv.path, name=fv.name, action="RECOMMEND_OPTIMIZE",
+        path=fv.path, name=fv.name, action="transcode",
         confidence=0.70, confidence_band="MEDIUM", is_ml_predicted=False,
         decision_source="RULE",
-        reasoning=f"Video has MEDIUM redundancy ({fv.video_codec}, {fv.video_bitrate // 1000}kbps). Re-encoding could yield moderate space savings.",
+        reasoning=f"Video has MEDIUM redundancy ({fv.video_codec}, {fv.video_bitrate // 1000}kbps). Transcoding could yield moderate space savings.",
         priority="MEDIUM", estimated_savings=savings,
         rules_triggered=["RULE_4_MODERATE_VIDEO"]
     )
@@ -108,6 +134,8 @@ class DecisionEngine:
 
         self.bypass_rules = [
             _rule_duplicate,
+            _rule_semantic_duplicate,
+            _rule_near_duplicate,
             _rule_hot_protection,
             _rule_raw_video,
             _rule_moderate_video,
@@ -154,17 +182,17 @@ class DecisionEngine:
                 band = get_confidence_band(confidence)
                 
                 if strategy == "no_compression":
-                    action = "KEEP_HOT"
+                    action = "skip"
                     priority = "LOW"
                     savings = 0
                     reason = f"ML model predicts 'no_compression' is optimal based on file profile (entropy {fv.entropy_score:.2f})."
                 elif strategy == "max_compression" and fv.access_frequency == "COLD":
-                    action = "ARCHIVE"
+                    action = "archive-to-cold"
                     priority = "HIGH" if fv.size_bytes > 50 * 1024 * 1024 else "MEDIUM"
                     savings = int(fv.size_bytes * 0.40) # Estimated
                     reason = f"ML model recommends deep archival compression ('max_compression') for this cold file."
                 else:
-                    action = "COMPRESS"
+                    action = "compress"
                     priority = "MEDIUM"
                     savings = int(fv.size_bytes * 0.30) # Estimated
                     reason = f"ML model selected '{strategy}' to optimize space."
@@ -201,21 +229,21 @@ class DecisionEngine:
                 
                 # Cold-start safe defaults 
                 if getattr(fv, 'video_bitrate', 0) > 0:
-                    action, reason = "KEEP_HOT", "Safe default (video) -> no_compression"
+                    action, reason = "skip", "Safe default (video) -> no_compression"
                 elif fv.size_bytes < getattr(config, 'MIN_BENCHMARK_SIZE', 1024):
-                    action, reason = "KEEP_HOT", "Safe default (small) -> no_compression"
+                    action, reason = "skip", "Safe default (small) -> no_compression"
                 elif fv.access_frequency == "COLD":
-                    action, reason = "KEEP_HOT", "Safe default (archive) -> no_compression"
+                    action, reason = "skip", "Safe default (archive) -> no_compression"
                 elif fv.entropy_score < 4.0:
-                    action, reason = "COMPRESS", "Safe default (low entropy) -> max_compression"
+                    action, reason = "compress", "Safe default (low entropy) -> max_compression"
                 else:
-                    action, reason = "COMPRESS", "Safe default -> balanced_compression"
+                    action, reason = "compress", "Safe default -> balanced_compression"
 
                 decisions[i] = Decision(
                     path=fv.path, name=fv.name, action=action,
                     confidence=0.50, confidence_band="LOW", is_ml_predicted=False,
                     decision_source="RULE",
-                    decision_trace={"source": "RULE", "override": action == "KEEP_HOT"},
+                    decision_trace={"source": "RULE", "override": action == "skip"},
                     reasoning=f"ML offline. {reason}",
                     priority="LOW", estimated_savings=0,
                     rules_triggered=["RULE_SAFE_DEFAULT"]

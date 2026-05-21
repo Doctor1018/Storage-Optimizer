@@ -243,6 +243,21 @@ def generate_training_corpus(target_rows: int = 2000) -> List[TrainingRow]:
                 else:
                     delta = min(delta, _random_in_range(0.50, 0.80))
 
+            # CDC delta_percentage (15% chance of being highly duplicate incremental copy)
+            if random.random() < 0.15:
+                delta_percentage = _random_in_range(0.01, 0.8)
+            else:
+                delta_percentage = 1.0
+
+            # Semantic Distance (10% chance of being conceptual duplicate)
+            rand_val = random.random()
+            if rand_val < 0.10:
+                semantic_distance = _random_in_range(0.0, 1.5)
+            elif rand_val < 0.80:
+                semantic_distance = _random_in_range(1.5, 15.0)
+            else:
+                semantic_distance = -1.0
+
             # Score computation
             if strategy == "no_compression":
                 score = 0.0
@@ -263,6 +278,8 @@ def generate_training_corpus(target_rows: int = 2000) -> List[TrainingRow]:
                 video_bitrate=video_bitrate,
                 video_codec=video_codec,
                 compressibility_delta=round(delta, 4),
+                delta_percentage=round(delta_percentage, 4),
+                semantic_distance=round(semantic_distance, 4),
                 best_strategy=strategy,
                 best_score=round(score, 4),
                 data_source="synthetic",
@@ -350,6 +367,21 @@ def generate_synthetic_rows(count: int) -> List[TrainingRow]:
                 strategy = "no_compression"
                 delta = _random_in_range(0.90, 1.05)
 
+        # CDC delta_percentage
+        if random.random() < 0.15:
+            delta_percentage = _random_in_range(0.01, 0.8)
+        else:
+            delta_percentage = 1.0
+
+        # Semantic Distance
+        rand_val = random.random()
+        if rand_val < 0.10:
+            semantic_distance = _random_in_range(0.0, 1.5)
+        elif rand_val < 0.80:
+            semantic_distance = _random_in_range(1.5, 15.0)
+        else:
+            semantic_distance = -1.0
+
         # Compute a synthetic score (not perfectly accurate but realistic)
         if strategy == "no_compression":
             score = 0.0
@@ -368,6 +400,8 @@ def generate_synthetic_rows(count: int) -> List[TrainingRow]:
             video_bitrate=video_bitrate,
             video_codec=video_codec,
             compressibility_delta=round(delta, 4),
+            delta_percentage=round(delta_percentage, 4),
+            semantic_distance=round(semantic_distance, 4),
             best_strategy=strategy,
             best_score=round(score, 4),
             data_source="synthetic",
@@ -420,6 +454,19 @@ def augment_real_rows(real_rows: List[TrainingRow], count: int) -> List[Training
         delta = source.compressibility_delta * random.uniform(0.95, 1.05)
         delta = round(max(0.01, min(1.5, delta)), 4)
 
+        # Perturb delta_percentage ±5%
+        src_delta_pct = getattr(source, "delta_percentage", 1.0)
+        delta_pct = src_delta_pct * random.uniform(0.95, 1.05)
+        delta_pct = round(max(0.0, min(1.0, delta_pct)), 4)
+
+        # Perturb semantic_distance ±10% if it is not -1.0
+        src_sem_dst = getattr(source, "semantic_distance", -1.0)
+        if src_sem_dst >= 0:
+            sem_dst = src_sem_dst * random.uniform(0.90, 1.10)
+            sem_dst = round(max(0.0, sem_dst), 4)
+        else:
+            sem_dst = -1.0
+
         # Slight chance of access tier shift
         access = source.access_frequency
         if random.random() < 0.10:
@@ -444,6 +491,8 @@ def augment_real_rows(real_rows: List[TrainingRow], count: int) -> List[Training
             video_bitrate=source.video_bitrate,
             video_codec=source.video_codec,
             compressibility_delta=delta,
+            delta_percentage=delta_pct,
+            semantic_distance=sem_dst,
             best_strategy=source.best_strategy,  # SAME label
             best_score=round(score, 4),
             data_source="augmented",

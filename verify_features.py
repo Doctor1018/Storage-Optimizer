@@ -26,6 +26,6 @@ print(f"\n{'='*70}")
 print(f"{'File':35s} | Feature Signal Summary")
 print(f"{'-'*35}-+-{'-'*50}")
 for fv in sorted(features, key=lambda x: -x.size_bytes)[:20]:
-    print(f"{fv.name:35s} | {fv.signal_summary}")
+    print(f"{fv.name:35s} | {fv.signal_summary} | delta={fv.delta_percentage:.2%} | sem={fv.semantic_distance}")
 
 print(f"\n[OK] Phase 2 verification complete.")

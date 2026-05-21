@@ -56,6 +56,12 @@ class FileProfile:
     # ── Video-Specific ──
     video_metadata: Optional[VideoMetadata] = None
 
+    # ── Unified Model & FUSE extensions ──
+    recipe_json: str = "[]"
+    last_action: str = ""
+    is_processed_by_ai: bool = False
+    last_scan_timestamp: str = ""
+
     @property
     def size_mb(self) -> float:
         """File size in megabytes."""
@@ -116,6 +122,8 @@ class FeatureVector:
     entropy_score: float = -1.0
     video_bitrate: int = 0
     video_codec: str = ""
+    delta_percentage: float = 1.0            # CDC chunk delta compared to parent
+    semantic_distance: float = -1.0           # FAISS semantic duplicate L2 distance
 
     def to_dict(self) -> dict:
         """Serialize to dictionary for storage or JSON export."""
@@ -136,6 +144,8 @@ class FeatureVector:
             "entropy_score": self.entropy_score,
             "video_bitrate": self.video_bitrate,
             "video_codec": self.video_codec,
+            "delta_percentage": self.delta_percentage,
+            "semantic_distance": self.semantic_distance,
         }
 
     @property
@@ -267,6 +277,7 @@ class BenchmarkResult:
     compression_time_ms: float = 0.0
     decompression_time_ms: float = 0.0
     space_saved_bytes: int = 0      # original - compressed
+    chunk_compression_ratio: float = 1.0  # average CDC chunk compression ratio
 
     def to_dict(self) -> dict:
         """Serialize for storage."""
@@ -279,6 +290,7 @@ class BenchmarkResult:
             "compression_time_ms": self.compression_time_ms,
             "decompression_time_ms": self.decompression_time_ms,
             "space_saved_bytes": self.space_saved_bytes,
+            "chunk_compression_ratio": self.chunk_compression_ratio,
         }
 
 
@@ -300,6 +312,8 @@ class TrainingRow:
     video_bitrate: int = 0
     video_codec: str = ""
     compressibility_delta: float = 1.0  # best compressed/original ratio
+    delta_percentage: float = 1.0       # CDC parent similarities
+    semantic_distance: float = -1.0     # FAISS semantic duplicate L2 distance
 
     # ── Label ──
     best_strategy: str = "no_compression"   # model-level label
@@ -319,6 +333,8 @@ class TrainingRow:
             "video_bitrate": self.video_bitrate,
             "video_codec": self.video_codec,
             "compressibility_delta": self.compressibility_delta,
+            "delta_percentage": self.delta_percentage,
+            "semantic_distance": self.semantic_distance,
             "best_strategy": self.best_strategy,
             "best_score": self.best_score,
             "data_source": self.data_source,

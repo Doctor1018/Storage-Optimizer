@@ -45,6 +45,8 @@ NUMERIC_FEATURES = [
     "entropy_score",
     "video_bitrate",
     "compressibility_delta",
+    "delta_percentage",
+    "semantic_distance",
 ]
 
 CATEGORICAL_FEATURES = [
@@ -102,6 +104,8 @@ def prepare_dataset(
             "entropy_score": row.entropy_score,
             "video_bitrate": row.video_bitrate,
             "compressibility_delta": row.compressibility_delta,
+            "delta_percentage": getattr(row, "delta_percentage", 1.0),
+            "semantic_distance": getattr(row, "semantic_distance", -1.0),
             "file_type": row.file_type,
             "access_frequency": row.access_frequency,
             "already_compressed": int(row.already_compressed),
@@ -299,6 +303,8 @@ def predict_strategy(
     x[0, 1] = features.get("entropy_score", 0.0)
     x[0, 2] = features.get("video_bitrate", 0)
     x[0, 3] = features.get("compressibility_delta", 1.0)
+    x[0, 4] = features.get("delta_percentage", 1.0)
+    x[0, 5] = features.get("semantic_distance", -1.0)
 
     # Derive Categoricals
     v_bitrate = features.get("video_bitrate", 0)
@@ -376,6 +382,8 @@ def predict_strategy_batch(
         x[i, 1] = features.get("entropy_score", 0.0)
         x[i, 2] = features.get("video_bitrate", 0)
         x[i, 3] = features.get("compressibility_delta", 1.0)
+        x[i, 4] = features.get("delta_percentage", 1.0)
+        x[i, 5] = features.get("semantic_distance", -1.0)
 
         # Categoricals
         v_bitrate = features.get("video_bitrate", 0)
@@ -425,3 +433,58 @@ def predict_strategy_batch(
             results.append((lbl, round(conf, 4)))
 
     return results
+
+
+def retrain_model_from_db(db_path: Optional[str] = None) -> Tuple[Optional[str], Optional[dict]]:
+    """
+    Retrain the RandomForest model using all benchmark data and profiles in the SQLite database,
+    plus synthetic training corpus, and save the model file.
+    """
+    from storage.database import DatabaseManager
+    from ml.dataset_builder import build_full_dataset
+    from ml.synthetic_generator import generate_training_corpus
+    from ml.model_store import save_model
+
+    # Use a fresh connection
+    with DatabaseManager(db_path) as db:
+        benchmarks = db.get_all_benchmarks()
+        profiles = db.get_all_profiles()
+        
+        if not benchmarks:
+            print("[Retrain] No benchmarks found in database. Cannot retrain.")
+            return None, None
+            
+        print(f"[Retrain] Loading {len(benchmarks)} benchmarks and {len(profiles)} profiles from DB...")
+        
+        corpus = []
+        real_corpus = build_full_dataset(benchmarks, profiles)
+        corpus.extend(real_corpus)
+        
+        # Add synthetic corpus for balanced strategy representation
+        synthetic_corpus = generate_training_corpus(target_rows=2000)
+        corpus.extend(synthetic_corpus)
+        
+        print(f"[Retrain] Total dataset size: {len(corpus)} rows ({len(real_corpus)} real/augmented, {len(synthetic_corpus)} synthetic)")
+        
+        # Prepare, train, evaluate
+        data = prepare_dataset(corpus)
+        model = train_model(data["X_train"], data["y_train"])
+        results = evaluate_model(
+            model, data["X_test"], data["y_test"],
+            data["label_encoder"], data["feature_names"],
+        )
+        
+        # Save model
+        model_path = save_model(
+            model=model,
+            encoders=data["encoders"],
+            label_encoder=data["label_encoder"],
+            feature_names=data["feature_names"],
+            metrics={"accuracy": results["accuracy"], "per_class_f1": results["per_class_f1"]},
+        )
+        
+        # Update last_trained_benchmark_count in metadata
+        db.set_metadata("last_trained_benchmark_count", str(len(benchmarks)))
+        
+        print(f"[Retrain] Retraining complete. Saved model to {model_path} with accuracy {results['accuracy']:.2%}")
+        return model_path, results

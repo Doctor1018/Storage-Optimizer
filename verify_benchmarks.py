@@ -26,8 +26,8 @@ if not all(deps.values()):
     exit(1)
 
 # ── Scan and profile ──
-print("\nScanning and profiling test_data/...")
-profiles = [enrich_profile(p) for p in scan_directory("test_data")]
+print("\nScanning and profiling Experiment_File _System...")
+profiles = [enrich_profile(p) for p in scan_directory("Experiment_File _System")]
 print(f"Found {len(profiles)} files")
 
 # ── Benchmark each file ──

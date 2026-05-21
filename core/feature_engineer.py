@@ -127,9 +127,52 @@ def build_duplicate_map(profiles: List[FileProfile]) -> Dict[str, int]:
     return dict(hash_counts)
 
 
+import json
+
+def _calculate_delta_percentage(profile: FileProfile, all_profiles: List[FileProfile]) -> float:
+    """Calculate the best CDC chunk delta percentage compared to any other file."""
+    if not all_profiles or len(all_profiles) <= 1:
+        return 1.0
+        
+    recipe_str = getattr(profile, 'recipe_json', '[]')
+    try:
+        recipe = json.loads(recipe_str)
+    except Exception:
+        recipe = []
+        
+    if not recipe:
+        return 1.0
+        
+    new_set = set(recipe)
+    lowest_delta = 1.0
+    
+    for other in all_profiles:
+        if other.path == profile.path:
+            continue
+        other_recipe_str = getattr(other, 'recipe_json', '[]')
+        try:
+            other_recipe = json.loads(other_recipe_str)
+        except Exception:
+            other_recipe = []
+            
+        if not other_recipe:
+            continue
+            
+        other_set = set(other_recipe)
+        new_chunks = new_set - other_set
+        delta = len(new_chunks) / len(new_set) if len(new_set) > 0 else 1.0
+        
+        if delta < lowest_delta:
+            lowest_delta = delta
+            
+    return lowest_delta
+
+
 def extract_features(
     profile: FileProfile,
     duplicate_map: Dict[str, int],
+    all_profiles: List[FileProfile] = None,
+    semantic_map: Dict[str, float] = None,
 ) -> FeatureVector:
     """
     Convert a single FileProfile into a decision-ready FeatureVector.
@@ -140,6 +183,8 @@ def extract_features(
     Args:
         profile: Raw file profile from Phase 1
         duplicate_map: hash → count mapping for duplicate detection
+        all_profiles: List of all file profiles to compare CDC similarity
+        semantic_map: Dict mapping file paths to their conceptual/semantic duplicate distance
     
     Returns:
         FeatureVector with all signals populated
@@ -154,6 +199,12 @@ def extract_features(
     if profile.video_metadata:
         video_bitrate = profile.video_metadata.bitrate
         video_codec = profile.video_metadata.codec
+
+    # CDC chunk delta
+    delta_pct = _calculate_delta_percentage(profile, all_profiles) if all_profiles else 1.0
+    
+    # Semantic distance
+    sem_dist = semantic_map.get(profile.path, -1.0) if semantic_map else -1.0
 
     return FeatureVector(
         # Identity
@@ -175,12 +226,15 @@ def extract_features(
         entropy_score=profile.entropy_score,
         video_bitrate=video_bitrate,
         video_codec=video_codec,
+        delta_percentage=delta_pct,
+        semantic_distance=sem_dist,
     )
 
 
 def extract_all_features(
     profiles: List[FileProfile],
     duplicate_map: Dict[str, int] = None,
+    semantic_map: Dict[str, float] = None,
 ) -> List[FeatureVector]:
     """
     Batch-convert all FileProfiles into FeatureVectors.
@@ -188,6 +242,7 @@ def extract_all_features(
     Args:
         profiles: List of raw file profiles from Phase 1
         duplicate_map: Optional pre-built duplicate map (computed if not provided)
+        semantic_map: Optional pre-built semantic distance map
     
     Returns:
         List of FeatureVectors, one per file
@@ -195,7 +250,7 @@ def extract_all_features(
     if duplicate_map is None:
         duplicate_map = build_duplicate_map(profiles)
 
-    return [extract_features(p, duplicate_map) for p in profiles]
+    return [extract_features(p, duplicate_map, profiles, semantic_map) for p in profiles]
 
 
 # ─────────────────────────────────────────────

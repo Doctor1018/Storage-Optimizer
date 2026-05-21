@@ -163,6 +163,39 @@ def _benchmark_zstd(data: bytes, level: int) -> tuple:
     return compressed, comp_time, decomp_time
 
 
+from core.chunker import Chunker
+
+
+def _run_chunk_benchmark(data: bytes, lib: str, level: int) -> float:
+    """
+    Split data into CDC chunks and return the average chunk compression ratio.
+    """
+    chunker = Chunker()
+    chunks = list(chunker.process_buffer(data))
+    if not chunks:
+        return 1.0
+    
+    total_original_size = sum(len(block) for _, block in chunks)
+    if total_original_size == 0:
+        return 1.0
+        
+    total_compressed_size = 0
+    for _, block in chunks:
+        if lib == "lz4":
+            compressed, _, _ = _benchmark_lz4(block)
+        elif lib == "zstandard":
+            compressed, _, _ = _benchmark_zstd(block, level)
+        else:
+            compressed = None
+            
+        if compressed is not None:
+            total_compressed_size += len(compressed)
+        else:
+            total_compressed_size += len(block)
+            
+    return total_compressed_size / total_original_size
+
+
 def _run_single_benchmark(
     data: bytes,
     strategy: str,
@@ -190,6 +223,9 @@ def _run_single_benchmark(
     compressed_size = len(compressed)
     space_saved = original_size - compressed_size
 
+    # Benchmark CDC chunks
+    chunk_ratio = _run_chunk_benchmark(data, lib, level)
+
     return BenchmarkResult(
         path=filepath,
         strategy=strategy,
@@ -199,6 +235,7 @@ def _run_single_benchmark(
         compression_time_ms=round(comp_time, 4),
         decompression_time_ms=round(decomp_time, 4),
         space_saved_bytes=max(0, space_saved),
+        chunk_compression_ratio=round(chunk_ratio, 4),
     )
 
 
@@ -238,6 +275,7 @@ def benchmark_file(profile: FileProfile) -> List[BenchmarkResult]:
             compression_time_ms=0.0,
             decompression_time_ms=0.0,
             space_saved_bytes=0,
+            chunk_compression_ratio=1.0,
         )]
 
     # Multi-point sampling

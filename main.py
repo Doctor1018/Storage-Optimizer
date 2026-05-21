@@ -192,7 +192,8 @@ def run_scan(
         # Log current decisions for future comparison
         console.print("[dim]Logging decisions for future feedback...[/]")
         db.log_decisions(decisions)
-        console.print(f"[green][ok][/] Logged [bold]{len(decisions)}[/] decisions to history")
+        db.populate_interactive_decisions(decisions)
+        console.print(f"[green][ok][/] Logged [bold]{len(decisions)}[/] decisions to interactive dashboard and history")
 
         # ─── Stage 9: ML Compression Benchmarks (optional) ───
         benchmark_results = []
@@ -301,7 +302,7 @@ def run_scan(
             # Feature importance
             console.print("[dim]Top features:[/]")
             for feat, imp in list(results["feature_importance"].items())[:5]:
-                bar = "█" * int(imp * 40)
+                bar = "#" * int(imp * 40)
                 console.print(f"  {feat:30s}: {imp:.4f}  {bar}")
 
             # Save model

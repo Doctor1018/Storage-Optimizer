@@ -48,25 +48,32 @@ class DatabaseManager:
         self.close()
 
     def init_db(self):
-        """Create the file_profiles table if it doesn't exist."""
+        """Create the unified database schema if it doesn't exist."""
+        # 1. First, drop file_profiles if it exists as an actual table so we can create it as a view
+        try:
+            self.conn.execute("DROP TABLE IF EXISTS file_profiles")
+        except sqlite3.OperationalError:
+            pass
+
+        # 2. Create the unified FUSE/README files table
         self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS file_profiles (
+            CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                path TEXT UNIQUE NOT NULL,
+                filename TEXT UNIQUE NOT NULL,
                 name TEXT NOT NULL,
                 extension TEXT,
                 mime_type TEXT,
-                size INTEGER,
+                size INTEGER NOT NULL,
+                recipe_json TEXT NOT NULL DEFAULT '[]',
                 created_time TEXT,
                 modified_time TEXT,
                 accessed_time TEXT,
                 access_tier TEXT,
-                entropy_score REAL,
+                entropy REAL,
                 blake3_hash TEXT,
                 file_category TEXT,
                 is_video INTEGER DEFAULT 0,
                 already_compressed INTEGER DEFAULT 0,
-                -- Video metadata (NULL for non-videos)
                 video_codec TEXT,
                 video_resolution TEXT,
                 video_width INTEGER,
@@ -74,21 +81,86 @@ class DatabaseManager:
                 video_bitrate INTEGER,
                 video_duration REAL,
                 video_is_raw INTEGER DEFAULT 0,
-                -- Scan metadata
-                scan_timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+                last_action TEXT,
+                is_processed_by_ai INTEGER DEFAULT 0,
+                last_scan_timestamp TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # Indexes for files table
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_filename ON files(filename)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_blake3_hash ON files(blake3_hash)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_file_category ON files(file_category)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_access_tier ON files(access_tier)")
+
+        # 3. Create FUSE-specific support tables (chunks and genealogy)
         self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_blake3_hash ON file_profiles(blake3_hash)
-        """)
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_file_category ON file_profiles(file_category)
-        """)
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_access_tier ON file_profiles(access_tier)
+            CREATE TABLE IF NOT EXISTS chunks (
+                hash_id TEXT PRIMARY KEY,
+                reference_count INTEGER DEFAULT 1,
+                physical_path TEXT NOT NULL
+            )
         """)
 
-        # ── Phase 5: Feedback Awareness & Phase 3 ML logging tables ──
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS genealogy (
+                parent_id INTEGER,
+                child_id INTEGER,
+                delta_percentage REAL,
+                FOREIGN KEY(parent_id) REFERENCES files(id),
+                FOREIGN KEY(child_id) REFERENCES files(id),
+                PRIMARY KEY (parent_id, child_id)
+            )
+        """)
+
+        # 4. Create backward-compatible VIEW for file_profiles
+        self.conn.execute("""
+            CREATE VIEW IF NOT EXISTS file_profiles AS
+            SELECT 
+                id,
+                filename AS path,
+                name,
+                extension,
+                mime_type,
+                size,
+                created_time,
+                modified_time,
+                accessed_time,
+                access_tier,
+                entropy AS entropy_score,
+                blake3_hash,
+                file_category,
+                is_video,
+                already_compressed,
+                video_codec,
+                video_resolution,
+                video_width,
+                video_height,
+                video_bitrate,
+                video_duration,
+                video_is_raw,
+                last_scan_timestamp AS scan_timestamp
+            FROM files
+        """)
+
+        # 5. Create decisions table for interactive feedback tracker
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER,
+                filename TEXT NOT NULL,
+                action TEXT NOT NULL,
+                confidence REAL,
+                priority TEXT,
+                estimated_savings INTEGER DEFAULT 0,
+                user_feedback TEXT DEFAULT 'pending',
+                timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(file_id) REFERENCES files(id)
+            )
+        """)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_decisions_filename ON decisions(filename)")
+
+        # 6. Legacy decision log tables (kept for drift detection & explainer pipeline)
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS decision_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,14 +195,10 @@ class DatabaseManager:
             except sqlite3.OperationalError:
                 pass
 
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_decision_path ON decision_log(path)
-        """)
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_decision_scan ON decision_log(scan_timestamp)
-        """)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_decision_path ON decision_log(path)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_decision_scan ON decision_log(scan_timestamp)")
 
-        # ── ML Run History Telemetry ──
+        # ML Run History Telemetry
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS run_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -142,6 +210,7 @@ class DatabaseManager:
             )
         """)
 
+        # Feedback Events
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS feedback_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,11 +222,9 @@ class DatabaseManager:
                 detected_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_feedback_path ON feedback_events(path)
-        """)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_path ON feedback_events(path)")
 
-        # ── Phase 1 ML: Benchmark & Training tables ──
+        # Benchmark & Training tables
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS compression_benchmarks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,10 +240,7 @@ class DatabaseManager:
                 UNIQUE(path, strategy)
             )
         """)
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_benchmark_path
-            ON compression_benchmarks(path)
-        """)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_benchmark_path ON compression_benchmarks(path)")
 
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS training_dataset (
@@ -189,41 +253,67 @@ class DatabaseManager:
                 video_bitrate INTEGER DEFAULT 0,
                 video_codec TEXT DEFAULT '',
                 compressibility_delta REAL DEFAULT 1.0,
+                delta_percentage REAL DEFAULT 1.0,
+                semantic_distance REAL DEFAULT -1.0,
                 best_strategy TEXT,
                 best_score REAL,
                 data_source TEXT DEFAULT 'real',
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_training_source ON training_dataset(data_source)")
+
+        # Retroactively add columns to compression_benchmarks
+        try:
+            self.conn.execute("ALTER TABLE compression_benchmarks ADD COLUMN chunk_compression_ratio REAL DEFAULT 1.0")
+        except sqlite3.OperationalError:
+            pass
+
+        # Retroactively add columns to training_dataset
+        for col, col_type in [
+            ("delta_percentage", "REAL DEFAULT 1.0"),
+            ("semantic_distance", "REAL DEFAULT -1.0"),
+        ]:
+            try:
+                self.conn.execute(f"ALTER TABLE training_dataset ADD COLUMN {col} {col_type}")
+            except sqlite3.OperationalError:
+                pass
+
+        # Create system metadata table
         self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_training_source
-            ON training_dataset(data_source)
+            CREATE TABLE IF NOT EXISTS metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
         """)
+
         self.conn.commit()
 
     def clear_profiles(self):
         """Clear all existing profiles (for fresh scans)."""
-        self.conn.execute("DELETE FROM file_profiles")
+        self.conn.execute("DELETE FROM files")
         self.conn.commit()
 
     def insert_profile(self, profile: FileProfile):
         """Insert or replace a file profile."""
         video = profile.video_metadata
         self.conn.execute("""
-            INSERT OR REPLACE INTO file_profiles (
-                path, name, extension, mime_type, size,
-                created_time, modified_time, accessed_time,
-                access_tier, entropy_score, blake3_hash,
+            INSERT OR REPLACE INTO files (
+                filename, name, extension, mime_type, size,
+                recipe_json, created_time, modified_time, accessed_time,
+                access_tier, entropy, blake3_hash,
                 file_category, is_video, already_compressed,
                 video_codec, video_resolution, video_width, video_height,
-                video_bitrate, video_duration, video_is_raw
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                video_bitrate, video_duration, video_is_raw,
+                last_action, is_processed_by_ai, last_scan_timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             profile.path,
             profile.name,
             profile.extension,
             profile.mime_type,
             profile.size,
+            getattr(profile, 'recipe_json', '[]'),
             profile.created_time.isoformat() if profile.created_time else None,
             profile.modified_time.isoformat() if profile.modified_time else None,
             profile.accessed_time.isoformat() if profile.accessed_time else None,
@@ -240,7 +330,27 @@ class DatabaseManager:
             video.bitrate if video else None,
             video.duration if video else None,
             1 if video and video.is_raw else 0,
+            getattr(profile, 'last_action', None),
+            1 if getattr(profile, 'is_processed_by_ai', False) else 0,
+            getattr(profile, 'last_scan_timestamp', None) or datetime.now().isoformat(),
         ))
+        
+        # Track CDC chunk references in the chunks table
+        recipe_str = getattr(profile, 'recipe_json', '[]')
+        try:
+            chunks = json.loads(recipe_str)
+            for chunk_hash in chunks:
+                physical_path = os.path.join("backend_store", "chunks", chunk_hash)
+                self.conn.execute("""
+                    INSERT OR IGNORE INTO chunks (hash_id, reference_count, physical_path)
+                    VALUES (?, 0, ?)
+                """, (chunk_hash, physical_path))
+                self.conn.execute("""
+                    UPDATE chunks SET reference_count = reference_count + 1 WHERE hash_id = ?
+                """, (chunk_hash,))
+        except Exception:
+            pass
+
         self.conn.commit()
 
     def insert_profiles_batch(self, profiles: List[FileProfile]):
@@ -248,20 +358,22 @@ class DatabaseManager:
         for profile in profiles:
             video = profile.video_metadata
             self.conn.execute("""
-                INSERT OR REPLACE INTO file_profiles (
-                    path, name, extension, mime_type, size,
-                    created_time, modified_time, accessed_time,
-                    access_tier, entropy_score, blake3_hash,
+                INSERT OR REPLACE INTO files (
+                    filename, name, extension, mime_type, size,
+                    recipe_json, created_time, modified_time, accessed_time,
+                    access_tier, entropy, blake3_hash,
                     file_category, is_video, already_compressed,
                     video_codec, video_resolution, video_width, video_height,
-                    video_bitrate, video_duration, video_is_raw
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    video_bitrate, video_duration, video_is_raw,
+                    last_action, is_processed_by_ai, last_scan_timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 profile.path,
                 profile.name,
                 profile.extension,
                 profile.mime_type,
                 profile.size,
+                getattr(profile, 'recipe_json', '[]'),
                 profile.created_time.isoformat() if profile.created_time else None,
                 profile.modified_time.isoformat() if profile.modified_time else None,
                 profile.accessed_time.isoformat() if profile.accessed_time else None,
@@ -278,7 +390,27 @@ class DatabaseManager:
                 video.bitrate if video else None,
                 video.duration if video else None,
                 1 if video and video.is_raw else 0,
+                getattr(profile, 'last_action', None),
+                1 if getattr(profile, 'is_processed_by_ai', False) else 0,
+                getattr(profile, 'last_scan_timestamp', None) or datetime.now().isoformat(),
             ))
+            
+            # Track CDC chunk references in the chunks table
+            recipe_str = getattr(profile, 'recipe_json', '[]')
+            try:
+                chunks = json.loads(recipe_str)
+                for chunk_hash in chunks:
+                    physical_path = os.path.join("backend_store", "chunks", chunk_hash)
+                    self.conn.execute("""
+                        INSERT OR IGNORE INTO chunks (hash_id, reference_count, physical_path)
+                        VALUES (?, 0, ?)
+                    """, (chunk_hash, physical_path))
+                    self.conn.execute("""
+                        UPDATE chunks SET reference_count = reference_count + 1 WHERE hash_id = ?
+                    """, (chunk_hash,))
+            except Exception:
+                pass
+
         self.conn.commit()
 
     # ── Phase 5: Decision Logging ──
@@ -547,65 +679,76 @@ class DatabaseManager:
     # ── Phase 1 ML: Benchmark Methods ──
 
     def insert_benchmark_results_batch(self, results: List[BenchmarkResult]):
-        """Insert benchmark results (upsert on path+strategy)."""
-        for r in results:
-            self.conn.execute("""
-                INSERT OR REPLACE INTO compression_benchmarks
-                (path, strategy, original_size, compressed_size,
-                 compression_ratio, compression_time_ms,
-                 decompression_time_ms, space_saved_bytes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                r.path, r.strategy, r.original_size, r.compressed_size,
-                r.compression_ratio, r.compression_time_ms,
-                r.decompression_time_ms, r.space_saved_bytes,
-            ))
-        self.conn.commit()
+         """Insert benchmark results (upsert on path+strategy)."""
+         for r in results:
+             self.conn.execute("""
+                 INSERT OR REPLACE INTO compression_benchmarks
+                 (path, strategy, original_size, compressed_size,
+                  compression_ratio, compression_time_ms,
+                  decompression_time_ms, space_saved_bytes, chunk_compression_ratio)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             """, (
+                 r.path, r.strategy, r.original_size, r.compressed_size,
+                 r.compression_ratio, r.compression_time_ms,
+                 r.decompression_time_ms, r.space_saved_bytes,
+                 getattr(r, 'chunk_compression_ratio', 1.0),
+             ))
+         self.conn.commit()
+
+         # Check if number of new benchmark rows exceeds the retraining threshold (500)
+         try:
+             self._check_and_trigger_retraining()
+         except Exception as e:
+             print(f"[Database] Warning: failed to trigger automatic retraining check: {e}")
 
     def get_all_benchmarks(self) -> List[BenchmarkResult]:
-        """Retrieve all benchmark results."""
-        cursor = self.conn.execute("""
-            SELECT path, strategy, original_size, compressed_size,
+         """Retrieve all benchmark results."""
+         cursor = self.conn.execute("""
+             SELECT path, strategy, original_size, compressed_size,
                    compression_ratio, compression_time_ms,
-                   decompression_time_ms, space_saved_bytes
-            FROM compression_benchmarks
-            ORDER BY path, strategy
-        """)
-        return [
-            BenchmarkResult(
-                path=row['path'],
-                strategy=row['strategy'],
-                original_size=row['original_size'] or 0,
-                compressed_size=row['compressed_size'] or 0,
-                compression_ratio=row['compression_ratio'] or 1.0,
-                compression_time_ms=row['compression_time_ms'] or 0.0,
-                decompression_time_ms=row['decompression_time_ms'] or 0.0,
-                space_saved_bytes=row['space_saved_bytes'] or 0,
-            )
-            for row in cursor.fetchall()
-        ]
+                   decompression_time_ms, space_saved_bytes,
+                   COALESCE(chunk_compression_ratio, 1.0) as chunk_compression_ratio
+             FROM compression_benchmarks
+             ORDER BY path, strategy
+         """)
+         return [
+             BenchmarkResult(
+                 path=row['path'],
+                 strategy=row['strategy'],
+                 original_size=row['original_size'] or 0,
+                 compressed_size=row['compressed_size'] or 0,
+                 compression_ratio=row['compression_ratio'] or 1.0,
+                 compression_time_ms=row['compression_time_ms'] or 0.0,
+                 decompression_time_ms=row['decompression_time_ms'] or 0.0,
+                 space_saved_bytes=row['space_saved_bytes'] or 0,
+                 chunk_compression_ratio=row['chunk_compression_ratio'] or 1.0,
+             )
+             for row in cursor.fetchall()
+         ]
 
     def get_benchmarks_for_file(self, path: str) -> List[BenchmarkResult]:
-        """Get benchmark results for a specific file."""
-        cursor = self.conn.execute("""
-            SELECT path, strategy, original_size, compressed_size,
+         """Get benchmark results for a specific file."""
+         cursor = self.conn.execute("""
+             SELECT path, strategy, original_size, compressed_size,
                    compression_ratio, compression_time_ms,
-                   decompression_time_ms, space_saved_bytes
-            FROM compression_benchmarks WHERE path = ?
-        """, (path,))
-        return [
-            BenchmarkResult(
-                path=row['path'],
-                strategy=row['strategy'],
-                original_size=row['original_size'] or 0,
-                compressed_size=row['compressed_size'] or 0,
-                compression_ratio=row['compression_ratio'] or 1.0,
-                compression_time_ms=row['compression_time_ms'] or 0.0,
-                decompression_time_ms=row['decompression_time_ms'] or 0.0,
-                space_saved_bytes=row['space_saved_bytes'] or 0,
-            )
-            for row in cursor.fetchall()
-        ]
+                   decompression_time_ms, space_saved_bytes,
+                   COALESCE(chunk_compression_ratio, 1.0) as chunk_compression_ratio
+             FROM compression_benchmarks WHERE path = ?
+         """, (path,))
+         return [
+             BenchmarkResult(
+                 path=row['path'],
+                 strategy=row['strategy'],
+                 original_size=row['original_size'] or 0,
+                 compressed_size=row['compressed_size'] or 0,
+                 compression_ratio=row['compression_ratio'] or 1.0,
+                 compression_time_ms=row['compression_time_ms'] or 0.0,
+                 decompression_time_ms=row['decompression_time_ms'] or 0.0,
+                 space_saved_bytes=row['space_saved_bytes'] or 0,
+                 chunk_compression_ratio=row['chunk_compression_ratio'] or 1.0,
+             )
+             for row in cursor.fetchall()
+         ]
 
     def get_benchmark_count(self) -> int:
         """Get total number of benchmark results."""
@@ -628,14 +771,15 @@ class DatabaseManager:
                 INSERT INTO training_dataset
                 (file_type, size_bytes, entropy_score, access_frequency,
                  already_compressed, video_bitrate, video_codec,
-                 compressibility_delta, best_strategy, best_score, data_source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 compressibility_delta, delta_percentage, semantic_distance,
+                 best_strategy, best_score, data_source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 r.file_type, r.size_bytes, r.entropy_score,
                 r.access_frequency, 1 if r.already_compressed else 0,
                 r.video_bitrate, r.video_codec,
-                r.compressibility_delta, r.best_strategy,
-                r.best_score, r.data_source,
+                r.compressibility_delta, r.delta_percentage, r.semantic_distance,
+                r.best_strategy, r.best_score, r.data_source,
             ))
         self.conn.commit()
 
@@ -644,7 +788,8 @@ class DatabaseManager:
         cursor = self.conn.execute("""
             SELECT file_type, size_bytes, entropy_score, access_frequency,
                    already_compressed, video_bitrate, video_codec,
-                   compressibility_delta, best_strategy, best_score, data_source
+                   compressibility_delta, delta_percentage, semantic_distance,
+                   best_strategy, best_score, data_source
             FROM training_dataset
             ORDER BY id
         """)
@@ -658,6 +803,8 @@ class DatabaseManager:
                 video_bitrate=row['video_bitrate'] or 0,
                 video_codec=row['video_codec'] or '',
                 compressibility_delta=row['compressibility_delta'] or 1.0,
+                delta_percentage=row['delta_percentage'] if row['delta_percentage'] is not None else 1.0,
+                semantic_distance=row['semantic_distance'] if row['semantic_distance'] is not None else -1.0,
                 best_strategy=row['best_strategy'] or 'no_compression',
                 best_score=row['best_score'] or 0.0,
                 data_source=row['data_source'] or 'real',
@@ -669,4 +816,113 @@ class DatabaseManager:
         """Clear the training dataset."""
         self.conn.execute("DELETE FROM training_dataset")
         self.conn.commit()
+
+    # ── System Metadata & Automatic Retraining ──
+
+    def get_metadata(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Retrieve metadata value for a key."""
+        cursor = self.conn.execute("SELECT value FROM metadata WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        return row['value'] if row else default
+
+    def set_metadata(self, key: str, value: str):
+        """Store or update a metadata key-value pair."""
+        self.conn.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", (key, value))
+        self.conn.commit()
+
+    def _check_and_trigger_retraining(self):
+        """Check if number of benchmarks has grown by 500+ since last model train and retrain."""
+        current_count = self.get_benchmark_count()
+        last_count_str = self.get_metadata("last_trained_benchmark_count", "0")
+        last_count = int(last_count_str)
+        
+        if current_count - last_count >= 500:
+            print(f"[Database] {current_count - last_count} new benchmark rows detected (threshold is 500). Triggering automatic model retraining...")
+            # We close database connection during training to avoid locking WAL
+            self.close()
+            try:
+                # Import here to avoid circular dependencies
+                from ml.classifier import retrain_model_from_db
+                retrain_model_from_db(self.db_path)
+            finally:
+                self.connect()
+
+    # ── Interactive Decision Log & Genealogy Helpers ──
+
+    def populate_interactive_decisions(self, decisions):
+        """Populate the decisions table with new pending recommendations."""
+        cursor = self.conn.execute("SELECT id, filename FROM files")
+        path_to_id = {row['filename']: row['id'] for row in cursor.fetchall()}
+        
+        for d in decisions:
+            file_id = path_to_id.get(d.path)
+            # Check if this filename is already present in 'decisions'
+            cursor = self.conn.execute(
+                "SELECT id, user_feedback FROM decisions WHERE filename = ?", (d.path,)
+            )
+            row = cursor.fetchone()
+            if row is None:
+                self.conn.execute("""
+                    INSERT INTO decisions (file_id, filename, action, confidence, priority, estimated_savings, user_feedback)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending')
+                """, (file_id, d.path, d.action, d.confidence, d.priority, d.estimated_savings))
+            else:
+                # If feedback is 'pending', we can update the action, confidence, priority, savings
+                if row['user_feedback'] == 'pending':
+                    self.conn.execute("""
+                        UPDATE decisions 
+                        SET file_id = ?, action = ?, confidence = ?, priority = ?, estimated_savings = ?
+                        WHERE id = ?
+                    """, (file_id, d.action, d.confidence, d.priority, d.estimated_savings, row['id']))
+        self.conn.commit()
+
+    def get_interactive_decisions(self) -> List[Dict]:
+        """Retrieve all records from the interactive decisions table."""
+        cursor = self.conn.execute("""
+            SELECT id, file_id, filename, action, confidence, priority, estimated_savings, user_feedback, timestamp
+            FROM decisions
+            ORDER BY timestamp DESC
+        """)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def update_decision_feedback(self, decision_id: int, feedback: str):
+        """Update user feedback for a decision ('accepted' or 'rejected')."""
+        self.conn.execute("""
+            UPDATE decisions
+            SET user_feedback = ?
+            WHERE id = ?
+        """, (feedback, decision_id))
+        self.conn.commit()
+
+    def get_genealogy_lineage(self) -> List[Dict]:
+        """Fetch all parent-child relationships from the genealogy table with paths."""
+        cursor = self.conn.execute("""
+            SELECT g.parent_id, g.child_id, g.delta_percentage,
+                   f1.filename AS parent_path, f1.name AS parent_name, f1.size AS parent_size,
+                   f2.filename AS child_path, f2.name AS child_name, f2.size AS child_size
+            FROM genealogy g
+            JOIN files f1 ON g.parent_id = f1.id
+            JOIN files f2 ON g.child_id = f2.id
+            ORDER BY g.parent_id, g.child_id
+        """)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_feedback_events(self) -> List[Dict]:
+        """Fetch all logged feedback and drift events."""
+        cursor = self.conn.execute("""
+            SELECT id, path, event_type, detail, previous_action, previous_confidence, detected_at
+            FROM feedback_events
+            ORDER BY detected_at DESC
+        """)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_run_history(self) -> List[Dict]:
+        """Fetch ML runs history telemetry."""
+        cursor = self.conn.execute("""
+            SELECT id, scan_timestamp, rules_applied, ml_used, low_conf_fallback, avg_confidence
+            FROM run_history
+            ORDER BY scan_timestamp ASC
+        """)
+        return [dict(row) for row in cursor.fetchall()]
+
 

@@ -2,7 +2,7 @@
 from core.scanner import scan_directory
 from core.profiler import enrich_profile
 from core.feature_engineer import build_duplicate_map, extract_all_features, summarize_signals
-from core.decision_engine import evaluate_batch, summarize_decisions
+from core.decision_engine import DecisionEngine, summarize_decisions
 
 print("Scanning and profiling...")
 profiles = [enrich_profile(p) for p in scan_directory("Experiment_File _System")]
@@ -12,7 +12,8 @@ dup_map = build_duplicate_map(profiles)
 features = extract_all_features(profiles, dup_map)
 
 print("Running decision engine...")
-decisions = evaluate_batch(features)
+engine = DecisionEngine()
+decisions = engine.evaluate_batch(features)
 summary = summarize_decisions(decisions)
 
 print(f"\n{'='*70}")

@@ -224,14 +224,53 @@ def _insight_keep_hot(decision: Decision, fv: FeatureVector) -> Insight:
         rules_triggered=decision.rules_triggered,
     )
 
+def _insight_semantic_dedup(decision: Decision, fv: FeatureVector) -> Insight:
+    """Generate insight for deduplicate-semantically action."""
+    savings = _fmt_size(decision.estimated_savings)
+    dist = fv.semantic_distance
+
+    return Insight(
+        path=fv.path,
+        name=fv.name,
+        headline=f"Semantic duplicate detected (L2 distance: {dist:.4f})",
+        detail=(
+            f"This {fv.file_type} file is semantically redundant. Our AI Semantic Scanner "
+            f"has detected a conceptually identical file in the system (distance: {dist:.4f}). "
+            f"Keeping only the latest or primary version would reclaim {savings}."
+        ),
+        evidence=[
+            f"Semantic similarity: FAISS vector match (distance: {dist:.4f})",
+            f"File size: {_fmt_size(fv.size_bytes)}",
+            f"Access frequency: {fv.access_frequency}",
+            f"Potential savings: {savings}",
+        ],
+        recommendation=(
+            f"Consolidate semantic versions. We recommend keeping the most recent copy "
+            f"and removing or archiving the redundant version to recover {savings}."
+        ),
+        icon="[AI_DUP]",
+        action=decision.action,
+        priority=decision.priority,
+        confidence=decision.confidence,
+        estimated_savings=decision.estimated_savings,
+        rules_triggered=decision.rules_triggered,
+    )
+
 
 # ─────────────────────────────────────────────
 # Insight Generation Dispatcher
 # ─────────────────────────────────────────────
 
 _INSIGHT_GENERATORS = {
-    "DEDUPLICATE": _insight_deduplicate,
+    "compress": _insight_compress,
+    "deduplicate-chunks": _insight_deduplicate,
+    "deduplicate-semantically": _insight_semantic_dedup,
+    "transcode": _insight_optimize_video,
+    "archive-to-cold": _insight_archive,
+    "skip": _insight_keep_hot,
+    # Backward compatible uppercase mappings
     "COMPRESS": _insight_compress,
+    "DEDUPLICATE": _insight_deduplicate,
     "ARCHIVE": _insight_archive,
     "RECOMMEND_OPTIMIZE": _insight_optimize_video,
     "KEEP_HOT": _insight_keep_hot,

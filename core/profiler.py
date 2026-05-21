@@ -1,16 +1,13 @@
-"""
-File profiler — computes entropy and BLAKE3 hash for content analysis.
-This is the second stage: enriching FileProfiles with content-derived features.
-"""
-
 import os
 import math
+import json
 from collections import Counter
 from typing import Optional
 
 import blake3
 
 from storage.models import FileProfile
+from core.chunker import Chunker
 import config
 
 
@@ -104,18 +101,31 @@ def compute_hash(filepath: str) -> str:
 def enrich_profile(profile: FileProfile) -> FileProfile:
     """
     Take a partially-filled FileProfile (from scanner) and add
-    entropy score and BLAKE3 hash.
+    entropy score, BLAKE3 hash, and CDC chunk recipe.
     
     Args:
         profile: FileProfile with metadata already filled
     
     Returns:
-        The same profile object, now enriched with entropy and hash
+        The same profile object, now enriched with entropy, hash, and CDC recipe
     """
     # Compute entropy
     profile.entropy_score = compute_entropy(profile.path)
 
     # Compute hash
     profile.blake3_hash = compute_hash(profile.path)
+
+    # Compute CDC chunk recipe if empty
+    if not getattr(profile, 'recipe_json', '') or profile.recipe_json == '[]':
+        try:
+            file_size = os.path.getsize(profile.path)
+            if file_size > 0:
+                with open(profile.path, 'rb') as f:
+                    data = f.read()
+                chunker = Chunker()
+                chunks = [c[0] for c in chunker.process_buffer(data)]
+                profile.recipe_json = json.dumps(chunks)
+        except Exception:
+            pass
 
     return profile

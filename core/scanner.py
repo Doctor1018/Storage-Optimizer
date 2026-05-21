@@ -1,14 +1,11 @@
-"""
-File scanner — walks a directory tree and collects file metadata.
-This is the first stage of the pipeline: discovery + metadata extraction.
-"""
-
 import os
 import time
+import json
 from datetime import datetime, timezone
 from typing import Generator, Set
 
 from storage.models import FileProfile
+from core.chunker import Chunker
 import config
 
 # Try to import magic for MIME type detection
@@ -91,6 +88,7 @@ def scan_directory(
     - Metadata (size, timestamps)
     - Access tier classification
     - Category and compression flags
+    - CDC chunk recipe (recipe_json)
     
     Entropy and hash are NOT computed here (done by profiler).
     
@@ -108,6 +106,8 @@ def scan_directory(
 
     if not os.path.isdir(target_path):
         raise ValueError(f"Target path is not a directory: {target_path}")
+
+    chunker = Chunker()
 
     for dirpath, dirnames, filenames in os.walk(target_path):
         # Filter out skip directories (modifying dirnames in-place)
@@ -145,6 +145,17 @@ def scan_directory(
             is_video = extension in config.VIDEO_EXTENSIONS
             already_compressed = _is_already_compressed(extension, mime_type)
 
+            # Run CDC chunker to get chunk recipe
+            recipe_json = "[]"
+            if size > 0:
+                try:
+                    with open(filepath, 'rb') as f:
+                        data = f.read()
+                    chunks = [c[0] for c in chunker.process_buffer(data)]
+                    recipe_json = json.dumps(chunks)
+                except Exception:
+                    pass
+
             yield FileProfile(
                 path=filepath,
                 name=name,
@@ -158,4 +169,6 @@ def scan_directory(
                 file_category=file_category,
                 is_video=is_video,
                 already_compressed=already_compressed,
+                recipe_json=recipe_json,
             )
+

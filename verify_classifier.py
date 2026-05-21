@@ -26,8 +26,8 @@ from ml.classifier import (
 )
 from ml.model_store import save_model
 
-PASS = "✅ PASS"
-FAIL = "❌ FAIL"
+PASS = "[PASS]"
+FAIL = "[FAIL]"
 
 
 def main():
@@ -91,7 +91,7 @@ def main():
     print("FEATURE IMPORTANCE")
     print(f"{'=' * 80}")
     for feat, imp in results["feature_importance"].items():
-        bar = "█" * int(imp * 50)
+        bar = "#" * int(imp * 50)
         print(f"  {feat:30s}: {imp:.4f}  {bar}")
 
     print(f"\n{'=' * 80}")
@@ -237,9 +237,9 @@ def main():
     # ─── Final Verdict ───
     print(f"\n{'=' * 80}")
     if all_passed:
-        print(f"  🚀 ALL CHECKS PASSED — PHASE 2 CLASSIFIER READY")
+        print(f"  ALL CHECKS PASSED — PHASE 2 CLASSIFIER READY")
     else:
-        print(f"  ⛔ SOME CHECKS FAILED — review issues above")
+        print(f"  SOME CHECKS FAILED — review issues above")
     print(f"{'=' * 80}")
 
     # Hard assertions
